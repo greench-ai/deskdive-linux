@@ -184,6 +184,12 @@ impl InheritableFd {
     }
 }
 
+impl std::os::fd::AsRawFd for InheritableFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
 impl Drop for InheritableFd {
     fn drop(&mut self) {
         let raw = self.fd.as_raw_fd();

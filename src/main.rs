@@ -59,6 +59,30 @@ enum Command {
         #[arg(long)]
         restore_token: Option<String>,
     },
+    /// Stream frames continuously, saving the latest as a PNG.
+    Watch {
+        /// Frames per second to request from the compositor.
+        #[arg(long, default_value_t = 10)]
+        fps: u32,
+        /// Stop after this many seconds.
+        #[arg(long, default_value_t = 10)]
+        seconds: u64,
+        /// Save the newest frame here, overwriting each time.
+        #[arg(long, default_value = "/tmp/deskdive-linux-live.png")]
+        output: std::path::PathBuf,
+        /// Write every Nth frame to `output` and print a line per write.
+        #[arg(long, default_value_t = 10)]
+        save_every: u32,
+        /// Seconds to wait for the consent dialog.
+        #[arg(long, default_value_t = 120)]
+        consent_timeout: u64,
+        /// Portal app id to claim; empty means use the inferred id.
+        #[arg(long, default_value = deskdive_linux::portal::DEFAULT_APP_ID)]
+        app_id: String,
+        /// Use this restore token instead of reading one from the permission db.
+        #[arg(long)]
+        restore_token: Option<String>,
+    },
 }
 
 #[tokio::main]
@@ -289,6 +313,98 @@ async fn main() -> anyhow::Result<()> {
                     eprintln!("warning: the streamed frame is effectively black");
                 }
             }
+        }
+
+        Command::Watch {
+            fps,
+            seconds,
+            output,
+            save_every,
+            consent_timeout,
+            app_id,
+            restore_token,
+        } => {
+            let conn = zbus::Connection::session().await?;
+
+            if !app_id.is_empty() {
+                let _ = deskdive_linux::portal::register_app_id(&conn, &app_id).await;
+            }
+
+            let saved = if restore_token.is_some() {
+                restore_token
+            } else {
+                let lookup = if app_id.is_empty() {
+                    deskdive_linux::portal::DEFAULT_APP_ID
+                } else {
+                    app_id.as_str()
+                };
+                deskdive_linux::screencast::cached_restore_token(lookup)
+            };
+
+            let session = deskdive_linux::screencast::ScreenCastSession::open(
+                conn,
+                deskdive_linux::screencast::ScreenCastOptions {
+                    restore_token: saved,
+                    consent_timeout: Duration::from_secs(consent_timeout),
+                    ..Default::default()
+                },
+            )
+            .await?;
+
+            let stream = session
+                .streams
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("session returned no streams"))?;
+            let (w, h) = stream.size.unwrap_or((0, 0));
+            println!(
+                "streaming node {} at {w}x{h}, {fps} fps requested",
+                stream.node_id
+            );
+
+            let fd = session.pipewire_fd().await?;
+            let std_fd: std::os::fd::OwnedFd = fd.into();
+            let stream = deskdive_linux::stream::FrameStream::start(
+                std_fd,
+                stream.node_id,
+                u32::try_from(w)?,
+                u32::try_from(h)?,
+                fps,
+                3,
+            )?;
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+            let started = std::time::Instant::now();
+            let mut count: u64 = 0;
+            let mut last_frac = 0.0_f64;
+
+            while std::time::Instant::now() < deadline {
+                let Some(frame) = stream.next_frame() else {
+                    break;
+                };
+                count += 1;
+                last_frac = frame.nonzero_fraction();
+
+                if count.is_multiple_of(u64::from(save_every.max(1)))
+                    && let Some(img) = frame.to_image()
+                {
+                    img.save(&output)?;
+                    let elapsed = started.elapsed().as_secs_f64();
+                    println!(
+                        "frame {count} at {:.2}s ({:.1} fps) -> {} ({:.1}% non-black)",
+                        elapsed,
+                        count as f64 / elapsed.max(f64::EPSILON),
+                        output.display(),
+                        last_frac * 100.0
+                    );
+                }
+            }
+
+            let elapsed = started.elapsed().as_secs_f64();
+            println!(
+                "stopped after {count} frames in {elapsed:.2}s ({:.2} fps), last frame {:.1}% non-black",
+                count as f64 / elapsed.max(f64::EPSILON),
+                last_frac * 100.0
+            );
         }
     }
 
