@@ -1,0 +1,150 @@
+//! deskdive-linux CLI.
+
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(
+    name = "deskdive-linux",
+    about = "Native Linux desktop capture and control for GNOME/Wayland via XDG portals",
+    version
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Report which portal interfaces are reachable on this desktop.
+    Doctor,
+    /// Capture one screenshot through the portal and report its real content.
+    Shot {
+        /// Write the PNG here instead of a temporary file.
+        #[arg(short, long)]
+        output: Option<std::path::PathBuf>,
+    },
+    /// Move the pointer through the RemoteDesktop portal (needs consent).
+    Move {
+        /// Absolute X in logical pixels.
+        x: f64,
+        /// Absolute Y in logical pixels.
+        y: f64,
+        /// Seconds to wait for the consent dialog.
+        #[arg(long, default_value_t = 60)]
+        consent_timeout: u64,
+    },
+    /// Print an MCP-shaped JSON description of the desktop without capturing.
+    Info,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Command::Doctor => {
+            let conn = zbus::Connection::session().await?;
+            println!("deskdive-linux diagnostics");
+
+            let shot = deskdive_linux::capture::portal_available(
+                &conn,
+                deskdive_linux::capture::SCREENSHOT_INTERFACE,
+            )
+            .await;
+            println!(
+                "[{}] Screenshot portal",
+                if shot { "ok" } else { "missing" }
+            );
+
+            let rd = deskdive_linux::capture::portal_available(
+                &conn,
+                deskdive_linux::input::REMOTE_DESKTOP_INTERFACE,
+            )
+            .await;
+            println!(
+                "[{}] RemoteDesktop portal (input)",
+                if rd { "ok" } else { "missing" }
+            );
+
+            let screencast = deskdive_linux::capture::portal_available(
+                &conn,
+                "org.freedesktop.portal.ScreenCast",
+            )
+            .await;
+            println!(
+                "[{}] ScreenCast portal (needs consent dialog)",
+                if screencast { "ok" } else { "missing" }
+            );
+
+            match deskdive_linux::capture::screenshot(&conn, false).await {
+                Ok(s) => {
+                    let frac = s.nonzero_fraction();
+                    println!(
+                        "[ok] live capture {}x{} ({:.1}% non-black)",
+                        s.width(),
+                        s.height(),
+                        frac * 100.0
+                    );
+                    if frac < 0.001 {
+                        println!(
+                            "     WARNING: frame is effectively black; a model would see nothing"
+                        );
+                    }
+                }
+                Err(e) => println!("[failed] live capture: {e}"),
+            }
+        }
+
+        Command::Shot { output } => {
+            let conn = zbus::Connection::session().await?;
+            let shot = deskdive_linux::capture::screenshot(&conn, false).await?;
+            let frac = shot.nonzero_fraction();
+            let dest = output.unwrap_or_else(|| std::path::PathBuf::from("/tmp/deskdive-linux.png"));
+            shot.image.save(&dest)?;
+            println!(
+                "captured {}x{} -> {} ({:.2}% non-black)",
+                shot.width(),
+                shot.height(),
+                dest.display(),
+                frac * 100.0
+            );
+            if frac < 0.001 {
+                eprintln!("warning: the captured frame is effectively black");
+            }
+        }
+
+        Command::Move {
+            x,
+            y,
+            consent_timeout,
+        } => {
+            let conn = zbus::Connection::session().await?;
+            println!("requesting pointer control (a consent dialog may appear)");
+            let rd = deskdive_linux::input::RemoteDesktop::connect(
+                conn,
+                deskdive_linux::input::DEVICE_POINTER | deskdive_linux::input::DEVICE_KEYBOARD,
+                Duration::from_secs(consent_timeout),
+            )
+            .await?;
+            rd.move_absolute(x, y).await?;
+            println!("pointer moved to ({x}, {y})");
+        }
+
+        Command::Info => {
+            let conn = zbus::Connection::session().await?;
+            let shot = deskdive_linux::capture::screenshot(&conn, false).await?;
+            let info = serde_json::json!({
+                "backend": "xdg-desktop-portal",
+                "width": shot.width(),
+                "height": shot.height(),
+                "nonzero_fraction": shot.nonzero_fraction(),
+                "uri": shot.uri,
+            });
+            println!("{}", serde_json::to_string_pretty(&info)?);
+        }
+    }
+
+    Ok(())
+}
