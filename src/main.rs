@@ -37,6 +37,21 @@ enum Command {
     },
     /// Print an MCP-shaped JSON description of the desktop without capturing.
     Info,
+    /// Open a ScreenCast session, reusing a saved grant when possible.
+    ///
+    /// The first run shows a consent dialog and saves a restore token; later
+    /// runs reuse it and are silent.
+    Stream {
+        /// Print the token and stream info but do not consume frames.
+        #[arg(long)]
+        probe_only: bool,
+        /// Ignore any saved token and ask for consent again.
+        #[arg(long)]
+        forget: bool,
+        /// Seconds to wait for the consent dialog.
+        #[arg(long, default_value_t = 120)]
+        consent_timeout: u64,
+    },
 }
 
 #[tokio::main]
@@ -143,6 +158,69 @@ async fn main() -> anyhow::Result<()> {
                 "uri": shot.uri,
             });
             println!("{}", serde_json::to_string_pretty(&info)?);
+        }
+
+        Command::Stream {
+            probe_only,
+            forget,
+            consent_timeout,
+        } => {
+            let conn = zbus::Connection::session().await?;
+
+            let saved = if forget {
+                None
+            } else {
+                deskdive_linux::screencast::cached_restore_token()
+            };
+            match &saved {
+                Some(t) => println!("reusing saved grant {t}"),
+                None => println!("no saved grant; a consent dialog will appear once"),
+            }
+
+            let started = std::time::Instant::now();
+            let session = deskdive_linux::screencast::ScreenCastSession::open(
+                conn,
+                deskdive_linux::screencast::ScreenCastOptions {
+                    restore_token: saved,
+                    consent_timeout: Duration::from_secs(consent_timeout),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            let elapsed = started.elapsed();
+
+            println!(
+                "session {} opened in {:.2}s with {} stream(s)",
+                session.session_path(),
+                elapsed.as_secs_f64(),
+                session.streams.len()
+            );
+            for s in &session.streams {
+                println!(
+                    "  node_id={} id={:?} source_type={} size={:?}",
+                    s.node_id, s.id, s.source_type, s.size
+                );
+            }
+            if let Some(t) = &session.restore_token {
+                println!("restore_token {t}");
+            }
+            println!(
+                "consent was {} (fast open means the grant was reused)",
+                if elapsed < Duration::from_secs(3) {
+                    "reused"
+                } else {
+                    "requested now"
+                }
+            );
+
+            if !probe_only {
+                let fd = session.pipewire_fd().await?;
+                println!("pipewire remote fd acquired: {fd:?}");
+                println!(
+                    "frame consumption needs a PipeWire client on that fd; use --probe-only \
+                     for negotiation checks"
+                );
+            }
         }
     }
 

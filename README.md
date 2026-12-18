@@ -68,6 +68,49 @@ or blanked. Feeding that to a vision model produces confident nonsense.
 So `Screenshot::nonzero_fraction()` and `is_blank()` exist, and `doctor` warns
 rather than reporting success.
 
+## Persistent consent: ask once, never again
+
+The `Start` dialog is the main obstacle to automating `ScreenCast`. The portal
+has a mechanism for it, and it works on GNOME:
+
+* `SelectSources` with **`persist_mode = 2`** asks for a grant that lasts until
+  explicitly revoked.
+* A successful `Start` then returns a **`restore_token`**.
+* Pass that token back into `SelectSources` on later sessions and the dialog is
+  skipped entirely.
+
+Measured on Ubuntu 26.04 / GNOME 50:
+
+```
+first run:  dialog shown, Start -> 1 stream (node 83, 1920x1080)
+            restore_token 2509709f-5784-42dd-9f4c-db9d7c27cd0c
+later runs: session opened in 0.01s, same stream, no dialog
+```
+
+```console
+$ deskdive-linux stream --probe-only
+reusing saved grant 2509709f-5784-42dd-9f4c-db9d7c27cd0c
+session /org/freedesktop/portal/desktop/session/1_1458/deskdive_sc opened in 0.01s with 1 stream(s)
+  node_id=83 id=Some("0") source_type=1 size=Some((1920, 1080))
+consent was reused (fast open means the grant was reused)
+```
+
+The grant is stored per **application id** in
+`~/.local/share/flatpak/db/screencast` (a GVariant table written by
+xdg-desktop-portal). The app id comes from `GIO_LAUNCHED_DESKTOP_FILE` when set,
+otherwise the executable name — so a child process inherits its launcher's
+identity, and launching from a *different* `.desktop` entry produces a
+*different* grant and a fresh dialog. If the token is ever lost, the table on
+disk can be scanned for it (`screencast::cached_restore_token`).
+
+To force the dialog again, delete the entry:
+
+```sh
+rm ~/.local/share/flatpak/db/screencast
+```
+
+`deskdive-linux stream --forget` ignores the saved token without deleting it.
+
 ## What works today
 
 ```console
@@ -89,17 +132,18 @@ captured 1920x1080 -> /tmp/frame.png (52.64% non-black)
 | `doctor` | Reachability of each portal, then one real capture with a blank-frame warning |
 | `shot -o FILE` | One screenshot through the portal, saved as PNG |
 | `move X Y` | Absolute pointer move via `RemoteDesktop` (consent dialog) |
+| `stream` | Open a ScreenCast session; reuses a saved grant, no dialog after the first |
 | `info` | Capture metadata as JSON |
 
 ## What is not done yet
 
 Stated plainly so nobody mistakes this for finished:
 
-- **`ScreenCast` returns 0 streams** in my probes. `Screenshot` gives one frame
-  per call; continuous capture needs ScreenCast + a PipeWire consumer.
-  `gst-launch-1.0` with `pipewiresrc` is installed and is the intended
-  consumer (that is what the `pipewire` feature is for), but the stream
-  negotiation is not wired up.
+- **Frame consumption is not wired up.** Session negotiation works and yields
+  a real PipeWire node (83 at 1920x1080) plus a remote fd, but no client reads
+  frames off that fd yet, so `stream` proves the pipeline and stops short of
+  pixels. `libpipewire-0.3-dev` and the `pipewire` crate are the intended route;
+  `gst-launch-1.0` with `pipewiresrc` is a working fallback.
 - **Input is not verified end-to-end.** `RemoteDesktop` and `InputCapture` are
   exported by the portal *and* implemented by `org.freedesktop.impl.portal.desktop.gnome`,
   and `NotifyPointerMotionAbsolute` is a direct D-Bus method needing no `libei`

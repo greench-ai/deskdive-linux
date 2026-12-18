@@ -8,6 +8,8 @@
 pub mod capture;
 pub mod input;
 pub mod portal;
+pub mod screencast;
 
 pub use capture::{CaptureError, Screenshot};
 pub use input::{InputError, RemoteDesktop};
+pub use screencast::{ScreenCastError, ScreenCastOptions, ScreenCastSession, Stream};

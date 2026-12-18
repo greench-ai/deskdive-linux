@@ -84,8 +84,22 @@ impl Response {
         p.ok().map(|p| p.to_string())
     }
 
+    /// Read a result that denotes a D-Bus object path.
+    ///
+    /// Portals are inconsistent here: `session_handle` comes back as a **plain
+    /// string** from GNOME (verified: `/org/freedesktop/portal/desktop/session/1_1457/dbgs`
+    /// typed `str`), while the spec types it as an object path. Accept both.
     pub fn object_path(&self, key: &str) -> Option<OwnedObjectPath> {
-        self.results.get(key)?.try_clone().ok()?.try_into().ok()
+        if let Ok(p) = self.results.get(key)?.try_clone().ok()?.try_into() {
+            let p: OwnedObjectPath = p;
+            return Some(p);
+        }
+        // Fall back to a string form and validate it looks like a path.
+        let s = self.string(key)?;
+        if !s.starts_with('/') {
+            return None;
+        }
+        OwnedObjectPath::try_from(s).ok()
     }
 
     pub fn u32(&self, key: &str) -> Option<u32> {
