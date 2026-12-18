@@ -59,6 +59,25 @@ enum Command {
         #[arg(long)]
         restore_token: Option<String>,
     },
+    /// Capture one frame and ask a local vision model about it.
+    ///
+    /// Downscales to 512px and disables thinking by default: measured on this
+    /// CPU box, a 512px frame costs 3.6-4.7 s while a 768px one costs ~10 s, and
+    /// thinking tokens produce an empty answer for this task.
+    Describe {
+        /// Ollama model to use. Must support vision.
+        #[arg(long, default_value = "lfm3-vl:2b")]
+        model: String,
+        /// Question to ask about the frame.
+        #[arg(long, default_value = "Describe what is on this desktop in one sentence.")]
+        prompt: String,
+        /// Width to downscale the frame to before sending.
+        #[arg(long, default_value_t = 512)]
+        width: u32,
+        /// Ollama endpoint.
+        #[arg(long, default_value = "http://127.0.0.1:11434")]
+        endpoint: String,
+    },
     /// Stream frames continuously, saving the latest as a PNG.
     Watch {
         /// Frames per second to request from the compositor.
@@ -311,6 +330,52 @@ async fn main() -> anyhow::Result<()> {
                 );
                 if frac < 0.001 {
                     eprintln!("warning: the streamed frame is effectively black");
+                }
+            }
+        }
+
+        Command::Describe {
+            model,
+            prompt,
+            width,
+            endpoint,
+        } => {
+            let conn = zbus::Connection::session().await?;
+            let shot = deskdive_linux::capture::screenshot(&conn, false).await?;
+            if shot.is_blank() {
+                anyhow::bail!(
+                    "captured frame is effectively black (is the screen locked?);                      refusing to ask a model about it"
+                );
+            }
+            println!(
+                "captured {}x{}, sending at {}px wide",
+                shot.width(),
+                shot.height(),
+                width
+            );
+
+            let started = std::time::Instant::now();
+            match deskdive_linux::describe::describe(
+                &endpoint,
+                &model,
+                &shot.image,
+                &prompt,
+                width,
+                Duration::from_secs(300),
+            )
+            .await
+            {
+                Ok(d) => {
+                    println!("model: {}", d.model);
+                    if let (Some(p), Some(e)) = (d.prompt_tokens, d.eval_tokens) {
+                        println!("tokens: prompt={p} eval={e}");
+                    }
+                    println!("elapsed: {:.2}s", d.total.as_secs_f64());
+                    println!("---");
+                    println!("{}", d.text);
+                }
+                Err(e) => {
+                    println!("describe failed after {:.2}s: {e}", started.elapsed().as_secs_f64());
                 }
             }
         }

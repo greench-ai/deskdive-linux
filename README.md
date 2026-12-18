@@ -68,6 +68,49 @@ or blanked. Feeding that to a vision model produces confident nonsense.
 So `Screenshot::nonzero_fraction()` and `is_blank()` exist, and `doctor` warns
 rather than reporting success.
 
+## Continuous streaming
+
+```console
+$ deskdive-linux watch --fps 10 --seconds 5
+streaming node 82 at 1920x1080, 10 fps requested
+frame 25 at 3.35s (7.5 fps) -> /tmp/deskdive-linux-live.png (56.3% non-black)
+stopped after 45 frames in 5.02s (8.97 fps), last frame 56.3% non-black
+```
+
+`FrameStream` spawns `gst-launch-1.0` with `fdsink` writing **raw RGBA frames**
+to a pipe, and reads them at a fixed stride in a background thread. The channel
+is **newest-frame-wins**: when it is full the oldest frame is dropped, because a
+control loop wants the latest state, not every frame. Frames were confirmed to
+differ between runs, so this is live, not a repeated still.
+
+Cost at 1920x1080 is ~8.3 MB per frame; request only the rate you can consume.
+
+## Small vision models
+
+`deskdive-linux describe` captures a frame and asks a local model about it.
+Benchmarks and caveats in [`docs/small-vision-models.md`](docs/small-vision-models.md);
+the headline numbers on a CPU-only Ryzen 7 5825U:
+
+| Input | Time |
+| --- | --- |
+| text only | 286 ms |
+| 384px frame | 4.3 s |
+| **512px frame** | **3.6-4.7 s** |
+| 768px frame | 10.2 s |
+
+Image tokens dominate: ~25-40 ms each. Two rules fall out of the measurements:
+
+* **Thinking must be off.** `think: true` made `lfm3-vl:2b` spend its whole
+  token budget reasoning and return an **empty** answer. `describe` always
+  disables it and treats an empty reply as a failure.
+* **Do not ask it for coordinates.** The same model asked for a click target
+  returned the entire screen as the bounding box. Use `xwininfo`/AT-SPI for
+  targets and let the model choose among *named* elements.
+
+A frame that is effectively black is refused rather than sent — a locked session
+produces a valid, all-black stream, and a model will confidently describe
+nothing.
+
 ## Frame capture: portal -> PipeWire -> PNG
 
 Session negotiation alone is not pixels. The portal gives a PipeWire remote fd
@@ -204,15 +247,16 @@ captured 1920x1080 -> /tmp/frame.png (52.64% non-black)
 | `shot -o FILE` | One screenshot through the portal, saved as PNG |
 | `move X Y` | Absolute pointer move via `RemoteDesktop` (consent dialog) |
 | `stream` | Open a ScreenCast session and capture one real frame; reuses a saved grant |
+| `watch` | Stream frames continuously at a chosen fps, saving the newest as PNG |
+| `describe` | Capture a frame and ask a local vision model about it |
 | `info` | Capture metadata as JSON |
 
 ## What is not done yet
 
 Stated plainly so nobody mistakes this for finished:
 
-- **Live video, not a frame pump.** `stream` grabs one frame per run. A
-  continuous frame loop (sustained `pipewiresrc` feeding a channel) is not
-  written yet; each invocation pays ~0.24 s.
+- **No closed control loop.** Capture (`watch`), inspection (`describe`) and
+  input (`move`) all work, but nothing yet chains them into look-decide-act.
 - **Input is not verified end-to-end.** `RemoteDesktop` and `InputCapture` are
   exported by the portal *and* implemented by `org.freedesktop.impl.portal.desktop.gnome`,
   and `NotifyPointerMotionAbsolute` is a direct D-Bus method needing no `libei`
