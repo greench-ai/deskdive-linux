@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=DeskDive Linux
+Comment=Native GNOME/Wayland desktop capture and control via XDG desktop portals
+Exec=deskdive-linux
+Icon=video-display
+Terminal=true
+Type=Application
+Categories=Utility;Accessibility;
+Keywords=screen;capture;screenshot;wayland;portal;

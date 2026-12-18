@@ -24,6 +24,55 @@ use zbus::OwnedObjectPath;
 pub const PORTAL_SERVICE: &str = "org.freedesktop.portal.Desktop";
 pub const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 pub const REQUEST_INTERFACE: &str = "org.freedesktop.portal.Request";
+/// Non-standard interface used to claim a stable application identity.
+pub const HOST_REGISTRY_INTERFACE: &str = "org.freedesktop.host.portal.Registry";
+
+/// The application id this process should be known by.
+///
+/// Portal grants are stored per app id, so a stable id is what makes a saved
+/// ScreenCast restore token usable across runs.
+///
+/// Without registration the id is *inferred* by the portal, and on GNOME that
+/// inference follows the launcher rather than the binary. Measured here: every
+/// run under this agent got `ollama-agent`, taken from the process's systemd
+/// cgroup scope `app-ollama\x2dagent-14437.scope`, even with a renamed binary,
+/// `env -i`, and `GIO_LAUNCHED_DESKTOP_FILE` unset. On a machine where this
+/// agent is not installed the inferred id would simply be something else — so
+/// nothing may depend on it.
+pub const DEFAULT_APP_ID: &str = "io.github.greenchai.DeskDiveLinux";
+
+/// Claim `app_id` for this process, so portal grants attach to a stable name.
+///
+/// `app_id` must match an installed `.desktop` file; the portal rejects ids it
+/// cannot resolve (`App info not found for '<id>'`). Returns `Ok(true)` when the
+/// registry accepted the id.
+///
+/// This is best-effort on purpose: older or non-GNOME portals do not implement
+/// the interface, and registration must never prevent capture from working.
+pub async fn register_app_id(conn: &Connection, app_id: &str) -> anyhow::Result<bool> {
+    let reply = conn
+        .call_method(
+            Some(PORTAL_SERVICE),
+            PORTAL_PATH,
+            Some(HOST_REGISTRY_INTERFACE),
+            "Register",
+            &(app_id, Options::new()),
+        )
+        .await;
+
+    match reply {
+        Ok(_) => Ok(true),
+        Err(zbus::Error::MethodError(name, detail, _))
+            if name.as_str() == "org.freedesktop.DBus.Error.UnknownInterface"
+                || name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+                || name.as_str() == "org.freedesktop.portal.Error.NotFound" =>
+        {
+            let _ = detail;
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// An options dictionary as portals expect it (`a{sv}`).
 pub type Options = HashMap<String, OwnedVariant>;

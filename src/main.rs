@@ -167,10 +167,30 @@ async fn main() -> anyhow::Result<()> {
         } => {
             let conn = zbus::Connection::session().await?;
 
+            // Claim a stable identity first: portal grants are stored per app
+            // id, so the restore token is only reusable under the same id.
+            match deskdive_linux::portal::register_app_id(
+                &conn,
+                deskdive_linux::portal::DEFAULT_APP_ID,
+            )
+            .await
+            {
+                Ok(true) => println!(
+                    "registered app id {}",
+                    deskdive_linux::portal::DEFAULT_APP_ID
+                ),
+                Ok(false) => println!(
+                    "portal has no app-id registry; grants will use the inferred id"
+                ),
+                Err(e) => println!("app-id registration failed (continuing): {e}"),
+            }
+
             let saved = if forget {
                 None
             } else {
-                deskdive_linux::screencast::cached_restore_token()
+                deskdive_linux::screencast::cached_restore_token(
+                    deskdive_linux::portal::DEFAULT_APP_ID,
+                )
             };
             match &saved {
                 Some(t) => println!("reusing saved grant {t}"),

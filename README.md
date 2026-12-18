@@ -97,11 +97,38 @@ consent was reused (fast open means the grant was reused)
 
 The grant is stored per **application id** in
 `~/.local/share/flatpak/db/screencast` (a GVariant table written by
-xdg-desktop-portal). The app id comes from `GIO_LAUNCHED_DESKTOP_FILE` when set,
-otherwise the executable name — so a child process inherits its launcher's
-identity, and launching from a *different* `.desktop` entry produces a
-*different* grant and a fresh dialog. If the token is ever lost, the table on
-disk can be scanned for it (`screencast::cached_restore_token`).
+xdg-desktop-portal).
+
+### The application id must be claimed, not inferred
+
+This mattered enough to be a bug. Without an explicit claim, GNOME *infers* the
+app id from the process's launcher, and on this machine that produced
+`ollama-agent` for every run — taken from the systemd cgroup scope
+`app-ollama\x2dagent-14437.scope`. Renaming the binary, `env -i`, and unsetting
+`GIO_LAUNCHED_DESKTOP_FILE` all failed to change it.
+
+That is unusable in the general case: a grant filed under `ollama-agent` does
+not exist on any machine without that agent installed.
+
+So the crate **claims its own id** before asking for a grant, using
+`org.freedesktop.host.portal.Registry`:
+
+```console
+$ deskdive-linux stream --probe-only
+registered app id io.github.greenchai.DeskDiveLinux
+reusing saved grant 01d22137-cdc8-43f9-8123-2cb33f2654e9
+session ... opened in 0.02s with 1 stream(s)
+```
+
+Verified from a clean environment (`env -i`, no agent variables, no cgroup
+change): registration succeeds and the saved grant is reused in 0.02 s.
+
+Registration requires an installed `.desktop` file whose **filename equals the
+app id**; the portal rejects ids it cannot resolve
+(`App info not found for '<id>'`). The crate ships
+`io.github.greenchai.DeskDiveLinux.desktop` and treats registration as
+best-effort — if a portal lacks the interface, capture still works, it simply
+falls back to the inferred id.
 
 To force the dialog again, delete the entry:
 
@@ -110,6 +137,11 @@ rm ~/.local/share/flatpak/db/screencast
 ```
 
 `deskdive-linux stream --forget` ignores the saved token without deleting it.
+
+Note that the table holds **one entry per app id**, so reading it must match on
+the id. A naive "first UUID in the file" scan returns another app's token and
+silently fails to skip the dialog; `cached_restore_token(app_id)` matches on the
+id, and a regression test pins that behaviour.
 
 ## What works today
 
@@ -159,8 +191,23 @@ Stated plainly so nobody mistakes this for finished:
 - `xdg-desktop-portal` and `xdg-desktop-portal-gnome`.
 - Rust 1.89+.
 
-No `libpipewire` or `libei` development headers are needed: capture is a file
-via the portal, and input is plain D-Bus.
+No `libpipewire` or `libei` development headers are needed for capture or input:
+capture is a file via the portal, and input is plain D-Bus. (They are only
+needed once frame consumption off the PipeWire fd is implemented.)
+
+For a stable portal identity, install the shipped desktop entry:
+
+```sh
+cp io.github.greenchai.DeskDiveLinux.desktop ~/.local/share/applications/
+update-desktop-database ~/.local/share/applications 2>/dev/null || true
+```
+
+**The filename must equal the app id.** `org.freedesktop.host.portal.Registry`
+resolves the id by looking for `<id>.desktop`, so a file named
+`deskdive-linux.desktop` is rejected with
+`App info not found for 'io.github.greenchai.DeskDiveLinux'`. Verified both ways.
+
+Adjust `Exec=` to the binary's absolute path if it is not on `PATH`.
 
 ## Build and test
 
