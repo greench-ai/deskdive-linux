@@ -298,29 +298,54 @@ fn permission_db_path() -> Option<PathBuf> {
     Some(data.join("flatpak/db/screencast"))
 }
 
+/// Extract every UUID-shaped substring, in order of appearance.
+///
+/// Tokens are **not** clean printable runs: the table stores them glued to a
+/// GVariant type signature, so the run reads `(va{sas})2509709f-5784-…`. An
+/// exact-shape test on the whole run misses them entirely, which is why the
+/// lookup returned `None` while a valid grant existed.
+fn uuids_in(bytes: &[u8]) -> Vec<(usize, String)> {
+    let runs = printable_runs(bytes);
+    let mut out = Vec::new();
+    for (run_index, run) in runs.iter().enumerate() {
+        let chars: Vec<char> = run.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if i + 36 <= chars.len() {
+                let candidate: String = chars[i..i + 36].iter().collect();
+                if is_uuid_shaped(&candidate) {
+                    out.push((run_index, candidate));
+                    i += 36;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Pull the restore token belonging to `app_id` out of the raw permission table.
 ///
-/// The table is a GVariant blob, not text, and it holds an entry **per app id**.
-/// Scanning for "the first UUID" is wrong: with several apps registered it
-/// returns whichever entry happens to sit first in the file. Measured here, the
-/// file held four distinct tokens across two identities (`ollama-agent` and
-/// `io.github.greenchai.DeskDiveLinux`) and a naive scan handed back a stale
-/// token belonging to the *other* app.
+/// The table is a GVariant blob and it holds an entry **per app id**. Scanning
+/// for "the first UUID" is wrong: with several apps registered it returns
+/// whichever entry happens to sit first. Measured here, the file held four
+/// distinct tokens across two identities and a naive scan handed back a stale
+/// token belonging to another app — which fails silently, because the caller
+/// then just sees the consent dialog again.
 ///
-/// So: find the app id, then take the first UUID that follows it.
+/// So: locate the app id's run, then take the next UUID that follows it.
 fn extract_token_for(bytes: &[u8], app_id: &str) -> Option<String> {
-    let text = printable_runs(bytes);
-    let id_pos = text
-        .iter()
-        .position(|r| r == app_id || r.ends_with(&format!(":{app_id}")))?;
+    let runs = printable_runs(bytes);
+    // The app id is also glued to its GVariant signature (`(suv)ollama-agent`),
+    // so match on containment rather than an exact run.
+    let id_pos = runs.iter().position(|r| r.contains(app_id))?;
 
-    // The token is stored after the app id within the same entry. Fall back to a
-    // bounded forward search, which is enough because one entry is small.
-    text.iter()
-        .skip(id_pos + 1)
-        .take(16)
-        .find(|r| is_uuid_shaped(r))
-        .cloned()
+    uuids_in(bytes)
+        .into_iter()
+        .filter(|(run_index, _)| *run_index >= id_pos)
+        .map(|(_, uuid)| uuid)
+        .next()
 }
 
 /// Split a binary blob into runs of printable characters.
@@ -371,10 +396,12 @@ mod tests {
     #[test]
     fn extract_token_finds_token_among_gvariant_noise() {
         // Mirrors the real file: binary header, app id, then the token.
+        // Real layout: the token is glued to a GVariant signature, so it is not
+        // a clean printable run.
         let mut blob = Vec::new();
         blob.extend_from_slice(b"GVariant\0\0\0main\0");
-        blob.extend_from_slice(b"ollama-agent\0");
-        blob.extend_from_slice(b"2509709f-5784-42dd-9f4c-db9d7c27cd0c\0");
+        blob.extend_from_slice(b"(suv)ollama-agent\0");
+        blob.extend_from_slice(b"(va{sas})2509709f-5784-42dd-9f4c-db9d7c27cd0c\0");
         blob.extend_from_slice(&[0x9a, 0x01, 0xff]);
         let got = extract_token_for(&blob, "ollama-agent").unwrap();
         assert_eq!(got, "2509709f-5784-42dd-9f4c-db9d7c27cd0c");
@@ -387,10 +414,10 @@ mod tests {
         // the dialog.
         let mut blob = Vec::new();
         blob.extend_from_slice(b"GVariant\0\0\0main\0");
-        blob.extend_from_slice(b"ollama-agent\0");
-        blob.extend_from_slice(b"aaaaaaaa-1111-2222-3333-444444444444\0");
-        blob.extend_from_slice(b"io.github.greenchai.DeskDiveLinux\0");
-        blob.extend_from_slice(b"bbbbbbbb-5555-6666-7777-888888888888\0");
+        blob.extend_from_slice(b"(suv)ollama-agent\0");
+        blob.extend_from_slice(b"(va{sas})aaaaaaaa-1111-2222-3333-444444444444\0");
+        blob.extend_from_slice(b"(suv)io.github.greenchai.DeskDiveLinux\0");
+        blob.extend_from_slice(b"(va{sas})bbbbbbbb-5555-6666-7777-888888888888\0");
         blob.extend_from_slice(&[0x01, 0x02]);
 
         assert_eq!(
@@ -406,7 +433,7 @@ mod tests {
 
     #[test]
     fn unknown_app_id_yields_no_token() {
-        let blob = b"GVariant\0\0main\0some-other-app\0aaaaaaaa-1111-2222-3333-444444444444\0";
+        let blob = b"GVariant\0\0main\0some-other-app\0(va{sas})aaaaaaaa-1111-2222-3333-444444444444\0";
         assert_eq!(extract_token_for(blob, "io.github.greenchai.DeskDiveLinux"), None);
     }
 

@@ -6,10 +6,12 @@
 //! that path.
 
 pub mod capture;
+pub mod frame;
 pub mod input;
 pub mod portal;
 pub mod screencast;
 
 pub use capture::{CaptureError, Screenshot};
+pub use frame::{capture_frame, capture_frame_owned, FrameError};
 pub use input::{InputError, RemoteDesktop};
 pub use screencast::{ScreenCastError, ScreenCastOptions, ScreenCastSession, Stream};

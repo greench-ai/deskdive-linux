@@ -68,6 +68,45 @@ or blanked. Feeding that to a vision model produces confident nonsense.
 So `Screenshot::nonzero_fraction()` and `is_blank()` exist, and `doctor` warns
 rather than reporting success.
 
+## Frame capture: portal -> PipeWire -> PNG
+
+Session negotiation alone is not pixels. The portal gives a PipeWire remote fd
+plus a node id, and something has to read frames off that fd.
+
+This crate delegates to `gst-launch-1.0` with `pipewiresrc`, which needs **no
+build-time C dependency** — only the `gstreamer1.0-pipewire` runtime plugin that
+most desktops already have. Linking `libpipewire` and writing a main-loop
+consumer would work too, but it raises the bar for anyone building this.
+
+```console
+$ deskdive-linux stream
+session ... opened in 0.02s with 1 stream(s)
+  node_id=84 id=Some("0") source_type=1 size=Some((1920, 1080))
+pipewire remote fd acquired; capturing node 84
+captured 1920x1080 from stream in 0.24s -> /tmp/deskdive-linux-stream.png (53.5% non-black)
+```
+
+### The fd trap
+
+`OpenPipeWireRemote` returns a **unix fd**, delivered over D-Bus as a *handle
+index* plus a separate fd list — **not** as a plain integer. Reading only the
+integer yields `0` (stdin), and the consumer then hangs with no error at all.
+Measured exactly that: a naive unpack produced `fd=0`, gstreamer sat for 60 s and
+timed out. The descriptor has to come from the fd list (`call_with_unix_fd_list`
+on the client side).
+
+A second trap: Rust sets `CLOEXEC` on descriptors it owns, so a spawned
+`gst-launch-1.0` inherits nothing and also hangs. `frame::InheritableFd` clears
+the flag for the duration and restores it on drop.
+
+### Requirements
+
+```sh
+sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire
+```
+
+`deskdive-linux doctor` reports whether `pipewiresrc` is actually available.
+
 ## Persistent consent: ask once, never again
 
 The `Start` dialog is the main obstacle to automating `ScreenCast`. The portal
@@ -164,18 +203,16 @@ captured 1920x1080 -> /tmp/frame.png (52.64% non-black)
 | `doctor` | Reachability of each portal, then one real capture with a blank-frame warning |
 | `shot -o FILE` | One screenshot through the portal, saved as PNG |
 | `move X Y` | Absolute pointer move via `RemoteDesktop` (consent dialog) |
-| `stream` | Open a ScreenCast session; reuses a saved grant, no dialog after the first |
+| `stream` | Open a ScreenCast session and capture one real frame; reuses a saved grant |
 | `info` | Capture metadata as JSON |
 
 ## What is not done yet
 
 Stated plainly so nobody mistakes this for finished:
 
-- **Frame consumption is not wired up.** Session negotiation works and yields
-  a real PipeWire node (83 at 1920x1080) plus a remote fd, but no client reads
-  frames off that fd yet, so `stream` proves the pipeline and stops short of
-  pixels. `libpipewire-0.3-dev` and the `pipewire` crate are the intended route;
-  `gst-launch-1.0` with `pipewiresrc` is a working fallback.
+- **Live video, not a frame pump.** `stream` grabs one frame per run. A
+  continuous frame loop (sustained `pipewiresrc` feeding a channel) is not
+  written yet; each invocation pays ~0.24 s.
 - **Input is not verified end-to-end.** `RemoteDesktop` and `InputCapture` are
   exported by the portal *and* implemented by `org.freedesktop.impl.portal.desktop.gnome`,
   and `NotifyPointerMotionAbsolute` is a direct D-Bus method needing no `libei`

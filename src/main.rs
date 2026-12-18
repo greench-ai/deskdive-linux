@@ -51,6 +51,13 @@ enum Command {
         /// Seconds to wait for the consent dialog.
         #[arg(long, default_value_t = 120)]
         consent_timeout: u64,
+        /// Claim this portal app id. Pass an empty string to skip registration
+        /// and accept the id the portal infers from the launcher.
+        #[arg(long, default_value = deskdive_linux::portal::DEFAULT_APP_ID)]
+        app_id: String,
+        /// Use this restore token instead of reading one from the permission db.
+        #[arg(long)]
+        restore_token: Option<String>,
     },
 }
 
@@ -92,6 +99,17 @@ async fn main() -> anyhow::Result<()> {
                 "[{}] ScreenCast portal (needs consent dialog)",
                 if screencast { "ok" } else { "missing" }
             );
+
+            let gst = deskdive_linux::frame::gst_available();
+            println!(
+                "[{}] gstreamer pipewiresrc (frame capture)",
+                if gst { "ok" } else { "missing" }
+            );
+            if !gst {
+                println!(
+                    "     Fix: sudo apt install gstreamer1.0-tools gstreamer1.0-pipewire"
+                );
+            }
 
             match deskdive_linux::capture::screenshot(&conn, false).await {
                 Ok(s) => {
@@ -164,33 +182,36 @@ async fn main() -> anyhow::Result<()> {
             probe_only,
             forget,
             consent_timeout,
+            app_id,
+            restore_token,
         } => {
             let conn = zbus::Connection::session().await?;
 
             // Claim a stable identity first: portal grants are stored per app
             // id, so the restore token is only reusable under the same id.
-            match deskdive_linux::portal::register_app_id(
-                &conn,
-                deskdive_linux::portal::DEFAULT_APP_ID,
-            )
-            .await
-            {
-                Ok(true) => println!(
-                    "registered app id {}",
-                    deskdive_linux::portal::DEFAULT_APP_ID
-                ),
-                Ok(false) => println!(
-                    "portal has no app-id registry; grants will use the inferred id"
-                ),
-                Err(e) => println!("app-id registration failed (continuing): {e}"),
+            if app_id.is_empty() {
+                println!("app-id registration skipped; using the portal's inferred id");
+            } else {
+                match deskdive_linux::portal::register_app_id(&conn, &app_id).await {
+                    Ok(true) => println!("registered app id {app_id}"),
+                    Ok(false) => println!(
+                        "portal has no app-id registry; grants will use the inferred id"
+                    ),
+                    Err(e) => println!("app-id registration failed (continuing): {e}"),
+                }
             }
 
             let saved = if forget {
                 None
+            } else if restore_token.is_some() {
+                restore_token
             } else {
-                deskdive_linux::screencast::cached_restore_token(
-                    deskdive_linux::portal::DEFAULT_APP_ID,
-                )
+                let lookup = if app_id.is_empty() {
+                    deskdive_linux::portal::DEFAULT_APP_ID
+                } else {
+                    app_id.as_str()
+                };
+                deskdive_linux::screencast::cached_restore_token(lookup)
             };
             match &saved {
                 Some(t) => println!("reusing saved grant {t}"),
@@ -234,12 +255,39 @@ async fn main() -> anyhow::Result<()> {
             );
 
             if !probe_only {
+                let node = session.streams[0].node_id;
                 let fd = session.pipewire_fd().await?;
-                println!("pipewire remote fd acquired: {fd:?}");
+                println!("pipewire remote fd acquired; capturing node {node}");
+
+                let out = std::path::PathBuf::from("/tmp/deskdive-linux-stream.png");
+                let started = std::time::Instant::now();
+                // zbus wraps the descriptor in its own OwnedFd; convert to the
+                // std one so the frame module (and its CLOEXEC handling) stays
+                // independent of the D-Bus library.
+                let std_fd: std::os::fd::OwnedFd = fd.into();
+                let image =
+                    deskdive_linux::frame::capture_frame_owned(std_fd, node, &out)?;
+                let elapsed = started.elapsed();
+
+                let (w, h) = (image.width(), image.height());
+                let total = f64::from(w) * f64::from(h);
+                let lit = image
+                    .pixels()
+                    .filter(|p| {
+                        u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) > 0
+                    })
+                    .count() as f64;
+                let frac = if total > 0.0 { lit / total } else { 0.0 };
+
                 println!(
-                    "frame consumption needs a PipeWire client on that fd; use --probe-only \
-                     for negotiation checks"
+                    "captured {w}x{h} from stream in {:.2}s -> {} ({:.1}% non-black)",
+                    elapsed.as_secs_f64(),
+                    out.display(),
+                    frac * 100.0
                 );
+                if frac < 0.001 {
+                    eprintln!("warning: the streamed frame is effectively black");
+                }
             }
         }
     }
